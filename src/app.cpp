@@ -81,6 +81,38 @@ void MergeRanges(std::vector<SWFRZ_SECTOR_RANGE>& ranges) {
     ranges.swap(merged);
 }
 
+/* 把扇区范围收拢到卷内：越界的丢弃、跨尾部的截断。
+   驱动按卷总扇区数建位图，范围越界会写到位图外的内存导致蓝屏。 */
+void ClampRanges(std::vector<SWFRZ_SECTOR_RANGE>& ranges, DWORD64 maxSector) {
+    if (maxSector == 0) {
+        ranges.clear();
+        return;
+    }
+    std::vector<SWFRZ_SECTOR_RANGE> safe;
+    safe.reserve(ranges.size());
+    for (auto& r : ranges) {
+        if (r.length == 0 || r.start >= maxSector) continue;
+        if (r.length > maxSector - r.start) r.length = maxSector - r.start;
+        if (r.length == 0) continue;
+        safe.push_back(r);
+    }
+    ranges.swap(safe);
+}
+
+/* 只接受纯十进制数字串，禁止 "+"、空白、负号与尾随字符 */
+bool ParseSectorNumber(const std::wstring& s, DWORD64* out) {
+    if (!out || s.empty()) return false;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') return false;
+    }
+    wchar_t* end = nullptr;
+    unsigned long long v = _wcstoui64(s.c_str(), &end, 10);
+    if (!end || *end != L'\0') return false;
+    if (v == (unsigned long long)-1) return false; // 溢出
+    *out = (DWORD64)v;
+    return true;
+}
+
 /* 计算单个文件的占用扇区（文件数据 + MFT 记录 + 父目录数据），移植并扩展自原 GUI GetFileSectorList */
 bool GetFileSectorList(const std::wstring& filePath, std::vector<SWFRZ_SECTOR_RANGE>& out) {
     out.clear();
@@ -236,10 +268,18 @@ DWORD WINAPI FolderWhiteListWorker(LPVOID p) {
         return 0;
     }
 
+    ClampRanges(ranges, self->wlWorkMaxSector);
+    if (ranges.empty()) {
+        self->wlOk = false;
+        self->wlMessage = L"所有扇区段均超出卷范围，未写入白名单";
+        self->wlDone = true;
+        self->wlBusy = false;
+        return 0;
+    }
     MergeRanges(ranges);
     self->wlProgress = 100;
 
-    bool ok = SWFRZ_SetWhiteListRanges(self->device, (DWORD)self->selected,
+    bool ok = SWFRZ_SetWhiteListRanges(self->device, (DWORD)self->wlWorkVolume,
                                        ranges.data(), ranges.size(), self->wlWorkValue);
     self->wlOk = ok;
     self->wlMessage = ok ? (L"白名单写入成功，共 " + std::to_wstring(ranges.size()) + L" 个扇区段")
@@ -434,18 +474,27 @@ void App::ApplyWhiteList() {
         return;
     }
 
-    wchar_t* end1 = nullptr;
-    wchar_t* end2 = nullptr;
-    unsigned long long start = wcstoull(wsStart.c_str(), &end1, 10);
-    unsigned long long count = wcstoull(wsCount.c_str(), &end2, 10);
-    if (end1 == wsStart.c_str() || end2 == wsCount.c_str() || count == 0) {
+    DWORD64 start = 0;
+    DWORD64 count = 0;
+    if (!ParseSectorNumber(wsStart, &start) || !ParseSectorNumber(wsCount, &count) || count == 0) {
         SetStatus(L"请输入有效的起始扇区和扇区数");
         return;
     }
 
+    DWORD64 maxSector = SelectedVolumeSectorCount();
+    if (maxSector == 0) {
+        SetStatus(L"无法获取卷总扇区数，未写入白名单");
+        return;
+    }
+    if (start >= maxSector) {
+        SetStatus(L"起始扇区超出卷范围，未写入白名单");
+        return;
+    }
+    if (count > maxSector - start) count = maxSector - start;
+
     SWFRZ_SECTOR_RANGE range{};
-    range.start = (DWORD64)start;
-    range.length = (DWORD64)count;
+    range.start = start;
+    range.length = count;
 
     if (!SWFRZ_SetWhiteListRanges(device, (DWORD)selected, &range, 1, wlValue)) {
         SetStatus(L"修改白名单失败: " + std::to_wstring(SWFRZ_GetLastError()));
@@ -486,6 +535,13 @@ void App::ApplyFileWhiteList() {
         return;
     }
 
+    ClampRanges(ranges, SelectedVolumeSectorCount());
+    if (ranges.empty()) {
+        SetStatus(L"文件扇区段超出卷范围，未写入白名单");
+        Notify(L"文件扇区段超出卷范围，未写入白名单");
+        return;
+    }
+
     if (!SWFRZ_SetWhiteListRanges(device, (DWORD)selected, ranges.data(), ranges.size(), wlValue)) {
         SetStatus(L"修改白名单失败: " + std::to_wstring(SWFRZ_GetLastError()));
         return;
@@ -522,6 +578,13 @@ void App::StartFolderWhiteList() {
 
     wlWorkPath = wlFolderPath;
     wlWorkValue = wlValue;
+    wlWorkVolume = selected;
+    wlWorkMaxSector = SelectedVolumeSectorCount();
+    if (wlWorkMaxSector == 0) {
+        SetStatus(L"无法获取卷总扇区数，未写入白名单");
+        Notify(L"无法获取卷总扇区数，未写入白名单");
+        return;
+    }
     wlDone = false;
     wlOk = false;
     wlProgress = 0;
@@ -593,6 +656,13 @@ bool App::HasVolume(int idx) const {
 
 char App::DriveLetter(int idx) const {
     return HasVolume(idx) ? info.volumeInfoList[idx]->name : '?';
+}
+
+DWORD64 App::SelectedVolumeSectorCount() const {
+    if (!HasVolume(selected)) return 0;
+    SWFRZ_VOLUME_INFO* vol = info.volumeInfoList[selected];
+    if (!vol) return 0;
+    return vol->volumeSectorCount;
 }
 
 bool App::PathMatchesSelectedVolume(const std::wstring& p) const {

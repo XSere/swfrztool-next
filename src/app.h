@@ -37,6 +37,8 @@ struct App {
     std::wstring wlFolderPath;   // 按文件夹页的路径
     std::wstring wlWorkPath;     // 后台计算使用的路径快照
     bool wlWorkValue = true;     // 后台计算使用的写入/清除快照
+    int wlWorkVolume = -1;       // 后台计算使用的卷号快照
+    DWORD64 wlWorkMaxSector = 0; // 后台计算使用的卷总扇区数快照
 
     std::atomic<bool> wlBusy{false};
     std::atomic<int> wlProgress{0};
@@ -77,6 +79,8 @@ struct App {
 
     bool HasVolume(int idx) const;
     char DriveLetter(int idx) const;
+    /* 选中卷的总扇区数；拿不到时返回 0（此时不允许写入白名单，避免驱动越界） */
+    DWORD64 SelectedVolumeSectorCount() const;
     SWFRZ_VOLUME_PROTECTION_STATUS ProtectStatus(int idx) const;
     bool ConfigProtect(int idx) const;    // 真实配置里该卷是否保护
     bool RedirectProtect(int idx) const;  // 伪装配置里该卷是否保护
